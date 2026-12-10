@@ -13,12 +13,16 @@ import { accounts } from '../support/accounts';
 // - TC-022 用 page.route 拦截 GET /auth/me；MSW 的 Service Worker 处理的请求不经过 page.route，故 WEB_MOCK=true 时跳过，
 //   在联调模式前端（VITE_USE_MOCK=false）上运行，接口全部拦截，不依赖后端数据。
 // - TC-016 须用构建产物（vite build + vite preview），地址放 WEB_BUILD_URL；未设置时跳过。
-//   TC016_BROWSER 选浏览器（chromium 默认 / firefox / webkit），按浏览器分别执行并记录。
+//   TC016_BROWSER 选浏览器（chromium 默认 / chrome / firefox / webkit），按浏览器分别执行并记录。
 //   pageshow.persisted 不为真（未从往返缓存恢复）时记为 BLOCKED（以 skip 体现），不记为通过。
 const WEB_MOCK = process.env.WEB_MOCK === 'true';
 const WEB_BUILD_URL = process.env.WEB_BUILD_URL;
-// TC-016 使用的浏览器：chromium（默认）、firefox、webkit
-const TC016_BROWSER = (process.env.TC016_BROWSER ?? 'chromium') as 'chromium' | 'firefox' | 'webkit';
+// TC-016 使用的浏览器：chromium（默认，Playwright 自带）、chrome（本机安装的 Google Chrome）、firefox、webkit
+const TC016_BROWSER = (process.env.TC016_BROWSER ?? 'chromium') as 'chromium' | 'chrome' | 'firefox' | 'webkit';
+const TC016_CHROMIUM = TC016_BROWSER === 'chromium' || TC016_BROWSER === 'chrome';
+// TC-016「系统外地址」的主机：127.0.0.1（默认，与 localhost 上的被测前端跨站）或 localhost（另一端口，同站不同源）。
+// Chromium 对跨站离开且在 pagehide 中改写历史记录的页面不放入往返缓存，同站时会放入；两种都属于系统外地址，分别执行。
+const TC016_OUTSIDE_HOST = process.env.TC016_OUTSIDE_HOST ?? '127.0.0.1';
 const NEEDS_BACKEND = 'WEB_MOCK=true：显示名须取自 dev 后端种子数据，不用前端 mock 的名字（QA-auth-004-admin 覆盖检查）';
 
 type Account = { account: string; password: string };
@@ -30,13 +34,15 @@ const t = (page: Page, id: string) => page.getByTestId(id);
 // ---------- 系统外页面：本机临时 HTTP 服务（与被测前端不同源） ----------
 let outside: http.Server;
 let OUTSIDE_URL = '';
+let OUTSIDE_PORT = 0;
 test.beforeAll(async () => {
   outside = http.createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end('<!doctype html><title>outside</title><p id="outside">系统外页面</p>');
   });
-  await new Promise<void>((r) => outside.listen(0, '127.0.0.1', r));
-  OUTSIDE_URL = `http://127.0.0.1:${(outside.address() as AddressInfo).port}/outside`;
+  await new Promise<void>((r) => outside.listen(0, r));
+  OUTSIDE_PORT = (outside.address() as AddressInfo).port;
+  OUTSIDE_URL = `http://127.0.0.1:${OUTSIDE_PORT}/outside`;
 });
 test.afterAll(async () => {
   await new Promise<void>((r) => outside.close(() => r()));
@@ -367,25 +373,33 @@ test.describe('REQ-004 退出后点「后退」（AC-005）', () => {
     for (const id of ['home-owner', 'defect-detail', 'defect-table', 'topbar']) expect(seen.ids).not.toContain(id);
   });
 
-  test(`TC-016 往返缓存恢复（构建产物，${TC016_BROWSER}）：A 的 pageshow.persisted 为真，随后回登录路由，详情不可见`, async ({ playwright }) => {
+  test(`TC-016 往返缓存恢复（构建产物，${TC016_BROWSER}，系统外地址 ${TC016_OUTSIDE_HOST}）：A 的 pageshow.persisted 为真，随后回登录路由，详情不可见`, async ({ playwright }) => {
     test.skip(!WEB_BUILD_URL, '未设置 WEB_BUILD_URL：TC-016 须在构建产物上运行（Vite 开发服务器的热更新连接会阻止往返缓存）');
     // channel 'chromium'（新版无头）：默认的 chromium-headless-shell 不支持往返缓存（BackForwardCacheDisabledForDelegate）
     // Firefox、WebKit 无此启动参数，按默认启动
     const browser =
-      TC016_BROWSER === 'chromium'
-        ? await playwright.chromium.launch({ channel: 'chromium', ignoreDefaultArgs: ['--disable-back-forward-cache'] })
+      TC016_BROWSER === 'chromium' || TC016_BROWSER === 'chrome'
+        ? await playwright.chromium.launch({ channel: TC016_BROWSER, ignoreDefaultArgs: ['--disable-back-forward-cache'] })
         : await playwright[TC016_BROWSER].launch();
+    test.info().annotations.push({ type: 'browser', description: `${TC016_BROWSER} ${browser.version()}` });
     try {
       const context = await browser.newContext({ baseURL: WEB_BUILD_URL });
       const a = await context.newPage();
+      // pageshow 记录存 sessionStorage（同一标签页同源跨文档保留），恢复后若再整页跳转到登录地址也不丢失
       await a.addInitScript(() => {
-        const w = window as unknown as { __qaPageshow: boolean[] };
-        w.__qaPageshow = [];
-        window.addEventListener('pageshow', (e) => w.__qaPageshow.push(e.persisted), { capture: true });
+        window.addEventListener(
+          'pageshow',
+          (e) => {
+            const list = JSON.parse(sessionStorage.getItem('qa-pageshow') || '[]') as boolean[];
+            list.push(e.persisted);
+            sessionStorage.setItem('qa-pageshow', JSON.stringify(list));
+          },
+          { capture: true },
+        );
       });
       // 记录 Chromium 不使用往返缓存的原因，作为 BLOCKED 证据
       const notUsed: string[] = [];
-      if (TC016_BROWSER === 'chromium') {
+      if (TC016_CHROMIUM) {
         const cdp = await context.newCDPSession(a);
         await cdp.send('Page.enable');
         cdp.on('Page.backForwardCacheNotUsed', (e) =>
@@ -395,7 +409,8 @@ test.describe('REQ-004 退出后点「后退」（AC-005）', () => {
       await login(a, accounts.owner, 'owner');
       const detail = await openFirstDetail(a);
       // 整页加载跳到系统外地址
-      await a.goto(OUTSIDE_URL);
+      test.info().annotations.push({ type: 'outside-host', description: TC016_OUTSIDE_HOST });
+      await a.goto(`http://${TC016_OUTSIDE_HOST}:${OUTSIDE_PORT}/outside`);
       await expect(a.locator('#outside')).toBeVisible();
 
       const b = await context.newPage();
@@ -404,13 +419,23 @@ test.describe('REQ-004 退出后点「后退」（AC-005）', () => {
       await t(b, 'btn-logout').click();
       await expectLoginNoBanner(b);
 
-      await a.goBack({ waitUntil: 'commit' });
-      await a.waitForTimeout(1000);
-      const shows = await a.evaluate(() => (window as unknown as { __qaPageshow?: boolean[] }).__qaPageshow ?? []);
+      // 从往返缓存恢复时可能没有新的导航提交事件，超时不算错误
+      await a.goBack({ waitUntil: 'commit', timeout: 5000 }).catch(() => null);
+      await a.waitForTimeout(1500);
+      // 从往返缓存恢复后 Playwright 的 waitForLoadState 可能一直等待，改为重试读取（恢复后可能还有整页跳转）
+      let shows: boolean[] = [];
+      await expect
+        .poll(async () => {
+          shows = await a
+            .evaluate(() => JSON.parse(sessionStorage.getItem('qa-pageshow') || '[]') as boolean[])
+            .catch(() => []);
+          return shows.length;
+        })
+        .toBeGreaterThan(0);
       test.info().annotations.push({ type: 'pageshow.persisted', description: JSON.stringify(shows) });
       test.info().annotations.push({ type: 'bfcache-not-used', description: JSON.stringify(notUsed) });
-      // 往返缓存恢复时，原文档的事件监听记录中最后一次 pageshow 为 persisted=true
-      if (shows[shows.length - 1] !== true) {
+      // 往返缓存恢复时，「后退」后出现一次 persisted=true 的 pageshow（之后可能还有整页跳转到登录地址的 persisted=false）
+      if (!shows.includes(true)) {
         test.skip(
           true,
           `BLOCKED：页面未从往返缓存恢复（pageshow.persisted 记录 ${JSON.stringify(shows)}，原因 ${JSON.stringify(notUsed)}），本次不记为通过`,
