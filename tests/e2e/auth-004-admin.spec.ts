@@ -13,9 +13,12 @@ import { accounts } from '../support/accounts';
 // - TC-022 用 page.route 拦截 GET /auth/me；MSW 的 Service Worker 处理的请求不经过 page.route，故 WEB_MOCK=true 时跳过，
 //   在联调模式前端（VITE_USE_MOCK=false）上运行，接口全部拦截，不依赖后端数据。
 // - TC-016 须用构建产物（vite build + vite preview），地址放 WEB_BUILD_URL；未设置时跳过。
+//   TC016_BROWSER 选浏览器（chromium 默认 / firefox / webkit），按浏览器分别执行并记录。
 //   pageshow.persisted 不为真（未从往返缓存恢复）时记为 BLOCKED（以 skip 体现），不记为通过。
 const WEB_MOCK = process.env.WEB_MOCK === 'true';
 const WEB_BUILD_URL = process.env.WEB_BUILD_URL;
+// TC-016 使用的浏览器：chromium（默认）、firefox、webkit
+const TC016_BROWSER = (process.env.TC016_BROWSER ?? 'chromium') as 'chromium' | 'firefox' | 'webkit';
 const NEEDS_BACKEND = 'WEB_MOCK=true：显示名须取自 dev 后端种子数据，不用前端 mock 的名字（QA-auth-004-admin 覆盖检查）';
 
 type Account = { account: string; password: string };
@@ -364,10 +367,14 @@ test.describe('REQ-004 退出后点「后退」（AC-005）', () => {
     for (const id of ['home-owner', 'defect-detail', 'defect-table', 'topbar']) expect(seen.ids).not.toContain(id);
   });
 
-  test('TC-016 往返缓存恢复（构建产物）：A 的 pageshow.persisted 为真，随后回登录路由，详情不可见', async ({ playwright }) => {
+  test(`TC-016 往返缓存恢复（构建产物，${TC016_BROWSER}）：A 的 pageshow.persisted 为真，随后回登录路由，详情不可见`, async ({ playwright }) => {
     test.skip(!WEB_BUILD_URL, '未设置 WEB_BUILD_URL：TC-016 须在构建产物上运行（Vite 开发服务器的热更新连接会阻止往返缓存）');
     // channel 'chromium'（新版无头）：默认的 chromium-headless-shell 不支持往返缓存（BackForwardCacheDisabledForDelegate）
-    const browser = await playwright.chromium.launch({ channel: 'chromium', ignoreDefaultArgs: ['--disable-back-forward-cache'] });
+    // Firefox、WebKit 无此启动参数，按默认启动
+    const browser =
+      TC016_BROWSER === 'chromium'
+        ? await playwright.chromium.launch({ channel: 'chromium', ignoreDefaultArgs: ['--disable-back-forward-cache'] })
+        : await playwright[TC016_BROWSER].launch();
     try {
       const context = await browser.newContext({ baseURL: WEB_BUILD_URL });
       const a = await context.newPage();
@@ -378,11 +385,13 @@ test.describe('REQ-004 退出后点「后退」（AC-005）', () => {
       });
       // 记录 Chromium 不使用往返缓存的原因，作为 BLOCKED 证据
       const notUsed: string[] = [];
-      const cdp = await context.newCDPSession(a);
-      await cdp.send('Page.enable');
-      cdp.on('Page.backForwardCacheNotUsed', (e) =>
-        notUsed.push(...e.notRestoredExplanations.map((x) => `${x.type}:${x.reason}`)),
-      );
+      if (TC016_BROWSER === 'chromium') {
+        const cdp = await context.newCDPSession(a);
+        await cdp.send('Page.enable');
+        cdp.on('Page.backForwardCacheNotUsed', (e) =>
+          notUsed.push(...e.notRestoredExplanations.map((x) => `${x.type}:${x.reason}`)),
+        );
+      }
       await login(a, accounts.owner, 'owner');
       const detail = await openFirstDetail(a);
       // 整页加载跳到系统外地址
