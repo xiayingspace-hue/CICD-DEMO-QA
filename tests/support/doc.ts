@@ -64,6 +64,8 @@ export class DocApi {
   readonly log: string[] = [];
   /** 本用例上传成功的文件，测完由 cleanup 下架 */
   readonly created: string[] = [];
+  /** 经页面上传的自建文件：登记能搜到它们的关键字（不超过 50 个字符），测完由 cleanup 找回并下架 */
+  readonly adopted: string[] = [];
   private tokens = new Map<string, string>();
 
   constructor(
@@ -141,6 +143,11 @@ export class DocApi {
 
   /** 测完把仍为已发布的自建文件下架（QA 文档「用例自建文件」）；已下架的返回 409，视为已清理 */
   async cleanup() {
+    for (const keyword of this.adopted) {
+      for (const d of await this.listAll(accounts.cso, keyword)) {
+        if (d.status === 'PUBLISHED' && !this.created.includes(d.documentId)) this.created.push(d.documentId);
+      }
+    }
     for (const id of this.created) {
       const res = await this.takeDown(accounts.cso, id);
       expect([200, 409], `清理：下架自建文件 ${id}`).toContain(res.status());
