@@ -4,6 +4,7 @@ const pwd = process.env.TEST_ACCOUNT_PASSWORD ?? 'Test@1234';
 export const accounts = {
   owner: { account: 'owner01', password: pwd },
   cso: { account: 'cso01', password: pwd },
+  cso02: { account: 'cso02', password: pwd }, // REQ-005：第二位 CSO（QA-doc-005-admin）
   sub: { account: 'sub01', password: pwd },
   disabled: { account: 'off01', password: pwd },
   expired: { account: 'owner-expired', password: pwd },
